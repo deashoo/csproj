@@ -1,0 +1,1423 @@
+
+import sqlite3
+import tkinter as tk
+from tkinter import ttk, messagebox
+from pathlib import Path
+from datetime import datetime, date, timedelta
+import subprocess
+import sys
+import csv
+
+BASE = Path(__file__).resolve().parent
+
+# Fresh database. Existing school.db is left untouched.
+DB = BASE / "school_v2.db"
+MONITOR = BASE / "focus_monitor.py"
+
+ACTIVITIES = [
+    "Theory", "Exercises", "Extra Questions", "PYQs", "Revision"
+]
+STATUSES = ["Pending", "In Progress", "Completed"]
+
+SYLLABUS = {
+    "Physics": [
+        "Electric Charges and Fields",
+        "Electrostatic Potential and Capacitance",
+        "Current Electricity",
+        "Moving Charges and Magnetism",
+        "Magnetism and Matter",
+        "Electromagnetic Induction",
+        "Alternating Current",
+        "Electromagnetic Waves",
+        "Ray Optics and Optical Instruments",
+        "Wave Optics",
+        "Dual Nature of Radiation and Matter",
+        "Atoms", "Nuclei",
+        "Semiconductor Electronics: Materials, Devices and Simple Circuits"
+    ],
+    "Chemistry": [
+        "Solutions", "Electrochemistry", "Chemical Kinetics",
+        "d- and f-Block Elements", "Coordination Compounds",
+        "Haloalkanes and Haloarenes", "Alcohols, Phenols and Ethers",
+        "Aldehydes, Ketones and Carboxylic Acids", "Amines",
+        "Biomolecules"
+    ],
+    "Mathematics": [
+        "Relations and Functions", "Inverse Trigonometric Functions",
+        "Matrices", "Determinants", "Continuity and Differentiability",
+        "Applications of Derivatives", "Integrals",
+        "Applications of Integrals", "Differential Equations",
+        "Vector Algebra", "Three-dimensional Geometry",
+        "Linear Programming", "Probability"
+    ],
+    "Computer Science": [
+        "Functions", "Exception Handling", "Text File Handling",
+        "Binary File Handling", "CSV File Handling",
+        "Stack Data Structure", "Computer Networks",
+        "Database Concepts and Relational Model", "SQL",
+        "Python-SQL Connectivity"
+    ]
+}
+
+
+# ---------------------------------------------------------
+# DATABASE
+# ---------------------------------------------------------
+
+def db_connect():
+    con = sqlite3.connect(DB, timeout=15)
+    con.row_factory = sqlite3.Row
+    con.execute("PRAGMA foreign_keys = ON")
+    con.execute("PRAGMA busy_timeout = 15000")
+    return con
+
+
+def initialise_database():
+    with db_connect() as con:
+        con.executescript("""
+        CREATE TABLE IF NOT EXISTS subjects (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL UNIQUE,
+            target_hours REAL NOT NULL DEFAULT 0
+        );
+
+        CREATE TABLE IF NOT EXISTS chapters (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            subject_id INTEGER NOT NULL,
+            name TEXT NOT NULL,
+            UNIQUE(subject_id, name),
+            FOREIGN KEY(subject_id) REFERENCES subjects(id)
+                ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS chapter_progress (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            chapter_id INTEGER NOT NULL,
+            activity TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'Pending',
+            updated_at TEXT,
+            UNIQUE(chapter_id, activity),
+            CHECK(status IN ('Pending','In Progress','Completed')),
+            CHECK(activity IN (
+                'Theory','Exercises','Extra Questions','PYQs','Revision'
+            )),
+            FOREIGN KEY(chapter_id) REFERENCES chapters(id)
+                ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS tasks (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            subject_id INTEGER NOT NULL,
+            chapter_id INTEGER NOT NULL,
+            title TEXT NOT NULL,
+            minutes INTEGER NOT NULL DEFAULT 30,
+            due_date TEXT,
+            done INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL,
+            FOREIGN KEY(subject_id) REFERENCES subjects(id),
+            FOREIGN KEY(chapter_id) REFERENCES chapters(id)
+        );
+
+        CREATE TABLE IF NOT EXISTS exams (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            subject_id INTEGER NOT NULL,
+            exam_date TEXT NOT NULL,
+            score REAL NOT NULL,
+            max_score REAL NOT NULL,
+            FOREIGN KEY(subject_id) REFERENCES subjects(id)
+        );
+
+        CREATE TABLE IF NOT EXISTS study_sessions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            subject_id INTEGER NOT NULL,
+            chapter_id INTEGER NOT NULL,
+            activity TEXT NOT NULL,
+            started_at TEXT NOT NULL,
+            ended_at TEXT,
+            duration_min REAL NOT NULL DEFAULT 0,
+            avg_focus REAL DEFAULT 0,
+            distractions INTEGER DEFAULT 0,
+            yawns INTEGER DEFAULT 0,
+            drowsiness INTEGER DEFAULT 0,
+            source TEXT DEFAULT 'Manual',
+            monitor_session TEXT UNIQUE,
+            FOREIGN KEY(subject_id) REFERENCES subjects(id),
+            FOREIGN KEY(chapter_id) REFERENCES chapters(id)
+        );
+
+        CREATE TABLE IF NOT EXISTS timetable (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            study_date TEXT NOT NULL,
+            start_time TEXT NOT NULL,
+            end_time TEXT NOT NULL,
+            subject_id INTEGER NOT NULL,
+            chapter_id INTEGER NOT NULL,
+            task TEXT NOT NULL,
+            FOREIGN KEY(subject_id) REFERENCES subjects(id),
+            FOREIGN KEY(chapter_id) REFERENCES chapters(id)
+        );
+
+        CREATE TABLE IF NOT EXISTS settings (
+            id INTEGER PRIMARY KEY CHECK(id=1),
+            start_time TEXT DEFAULT '16:00',
+            end_time TEXT DEFAULT '21:00',
+            break_minutes INTEGER DEFAULT 5
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_chapters_subject
+        ON chapters(subject_id);
+
+        CREATE INDEX IF NOT EXISTS idx_tasks_due
+        ON tasks(done, due_date);
+
+        CREATE INDEX IF NOT EXISTS idx_sessions_date
+        ON study_sessions(started_at);
+        """)
+
+        # Seed subjects and chapters without duplicating existing records.
+        for subject, chapter_list in SYLLABUS.items():
+            con.execute(
+                "INSERT OR IGNORE INTO subjects(name) VALUES(?)",
+                (subject,)
+            )
+
+            sid = con.execute(
+                "SELECT id FROM subjects WHERE name=?", (subject,)
+            ).fetchone()["id"]
+
+            for chapter in chapter_list:
+                con.execute("""
+                    INSERT OR IGNORE INTO chapters(subject_id,name)
+                    VALUES(?,?)
+                """, (sid, chapter))
+
+        # Each chapter gets five independent progress records.
+        chapters = con.execute("SELECT id FROM chapters").fetchall()
+
+        for chapter in chapters:
+            for activity in ACTIVITIES:
+                con.execute("""
+                    INSERT OR IGNORE INTO chapter_progress
+                    (chapter_id,activity,status)
+                    VALUES(?,?,'Pending')
+                """, (chapter["id"], activity))
+
+        con.execute("INSERT OR IGNORE INTO settings(id) VALUES(1)")
+
+
+# ---------------------------------------------------------
+# APPLICATION
+# ---------------------------------------------------------
+
+class StudyPlanner:
+
+    def __init__(self, root):
+        self.root = root
+        self.root.title("Smart Study Planner | Class XII")
+        self.root.geometry("1250x800")
+        self.root.minsize(1000, 650)
+
+        self.active_session = None
+        self.monitor_before = set()
+        self.monitor_process = None
+
+        self.style = ttk.Style()
+        self.style.theme_use("clam")
+        self.style.configure("Treeview", rowheight=27)
+        self.style.configure(
+            "Treeview.Heading",
+            font=("Segoe UI", 10, "bold")
+        )
+
+        self.build_interface()
+        self.refresh_all()
+
+    # ---------------- DATABASE HELPERS ----------------
+
+    def read(self, sql, args=()):
+        with db_connect() as con:
+            return con.execute(sql, args).fetchall()
+
+    def read_one(self, sql, args=()):
+        with db_connect() as con:
+            return con.execute(sql, args).fetchone()
+
+    def write(self, sql, args=()):
+        with db_connect() as con:
+            cur = con.execute(sql, args)
+            return cur.lastrowid
+
+    def subject_names(self):
+        return [
+            r["name"] for r in self.read(
+                "SELECT name FROM subjects ORDER BY name"
+            )
+        ]
+
+    def subject_id(self, name):
+        row = self.read_one(
+            "SELECT id FROM subjects WHERE name=?", (name,)
+        )
+        return row["id"] if row else None
+
+    def chapter_names(self, subject):
+        sid = self.subject_id(subject)
+        if sid is None:
+            return []
+        return [
+            r["name"] for r in self.read(
+                "SELECT name FROM chapters WHERE subject_id=? ORDER BY id",
+                (sid,)
+            )
+        ]
+
+    def chapter_id(self, subject, chapter):
+        sid = self.subject_id(subject)
+        if sid is None:
+            return None
+
+        row = self.read_one("""
+            SELECT id FROM chapters
+            WHERE subject_id=? AND name=?
+        """, (sid, chapter))
+
+        return row["id"] if row else None
+
+    # ---------------- INTERFACE ----------------
+
+    def build_interface(self):
+        header = ttk.Frame(self.root, padding=12)
+        header.pack(fill="x")
+
+        ttk.Label(
+            header,
+            text="SMART STUDY PLANNER",
+            font=("Segoe UI", 20, "bold")
+        ).pack(side="left")
+
+        ttk.Label(
+            header,
+            text="CBSE CLASS XII | PCM + COMPUTER SCIENCE"
+        ).pack(side="right")
+
+        self.tabs = ttk.Notebook(self.root)
+        self.tabs.pack(fill="both", expand=True, padx=10, pady=5)
+
+        self.dashboard = ttk.Frame(self.tabs, padding=12)
+        self.subjects_tab = ttk.Frame(self.tabs, padding=12)
+        self.chapters_tab = ttk.Frame(self.tabs, padding=12)
+        self.sessions_tab = ttk.Frame(self.tabs, padding=12)
+        self.focus_tab = ttk.Frame(self.tabs, padding=12)
+        self.timetable_tab = ttk.Frame(self.tabs, padding=12)
+
+        pages = [
+            (self.dashboard, "Dashboard"),
+            (self.subjects_tab, "Subjects & Marks"),
+            (self.chapters_tab, "Chapters & Tasks"),
+            (self.sessions_tab, "Study Sessions"),
+            (self.focus_tab, "Focus Monitor"),
+            (self.timetable_tab, "Timetable")
+        ]
+
+        for page, title in pages:
+            self.tabs.add(page, text=title)
+
+        self.build_dashboard()
+        self.build_subjects()
+        self.build_chapters()
+        self.build_sessions()
+        self.build_focus()
+        self.build_timetable()
+
+    # ---------------- WIDGET HELPERS ----------------
+
+    def make_tree(self, parent, columns, headings, height=9):
+        frame = ttk.Frame(parent)
+        frame.pack(fill="both", expand=True, pady=6)
+
+        tree = ttk.Treeview(
+            frame, columns=columns, show="headings", height=height
+        )
+
+        for col, heading in zip(columns, headings):
+            tree.heading(col, text=heading)
+            tree.column(col, width=130, anchor="center")
+
+        tree.column(columns[0], width=240, anchor="w")
+
+        scroll_y = ttk.Scrollbar(
+            frame, orient="vertical", command=tree.yview
+        )
+        scroll_x = ttk.Scrollbar(
+            frame, orient="horizontal", command=tree.xview
+        )
+
+        tree.configure(
+            yscrollcommand=scroll_y.set,
+            xscrollcommand=scroll_x.set
+        )
+
+        tree.grid(row=0, column=0, sticky="nsew")
+        scroll_y.grid(row=0, column=1, sticky="ns")
+        scroll_x.grid(row=1, column=0, sticky="ew")
+
+        frame.rowconfigure(0, weight=1)
+        frame.columnconfigure(0, weight=1)
+
+        return tree
+
+    def make_combo(self, parent, label, variable, values, column):
+        ttk.Label(parent, text=label).grid(
+            row=0, column=column * 2, padx=4, pady=5
+        )
+
+        widget = ttk.Combobox(
+            parent,
+            textvariable=variable,
+            values=values,
+            state="readonly",
+            width=22
+        )
+
+        widget.grid(row=0, column=column * 2 + 1, padx=4, pady=5)
+
+        if values and not variable.get():
+            variable.set(values[0])
+
+        return widget
+
+    def make_entry(self, parent, label, variable, column, width=16):
+        ttk.Label(parent, text=label).grid(
+            row=0, column=column * 2, padx=4, pady=5
+        )
+
+        ttk.Entry(
+            parent, textvariable=variable, width=width
+        ).grid(row=0, column=column * 2 + 1, padx=4, pady=5)
+
+    def update_combo(self, widget, variable, values):
+        widget["values"] = values
+        if variable.get() not in values:
+            variable.set(values[0] if values else "")
+
+    @staticmethod
+    def clear_tree(tree):
+        for item in tree.get_children():
+            tree.delete(item)
+
+    # ---------------- DASHBOARD ----------------
+
+    def build_dashboard(self):
+        f = self.dashboard
+
+        ttk.Label(
+            f, text="Study Overview",
+            font=("Segoe UI", 16, "bold")
+        ).pack(anchor="w")
+
+        self.dashboard_text = tk.StringVar()
+
+        ttk.Label(
+            f,
+            textvariable=self.dashboard_text,
+            font=("Segoe UI", 12),
+            justify="left"
+        ).pack(anchor="w", pady=12)
+
+        ttk.Button(
+            f, text="Refresh",
+            command=self.refresh_all
+        ).pack(anchor="w")
+
+        ttk.Label(
+            f, text="Recent Sessions",
+            font=("Segoe UI", 12, "bold")
+        ).pack(anchor="w", pady=(18, 4))
+
+        self.recent_tree = self.make_tree(
+            f,
+            ("started", "subject", "chapter", "activity", "minutes"),
+            ("Started", "Subject", "Chapter", "Activity", "Minutes")
+        )
+
+    def refresh_dashboard(self):
+        total = self.read_one(
+            "SELECT COUNT(*) n FROM chapters"
+        )["n"]
+
+        completed = self.read_one("""
+            SELECT COUNT(*) n
+            FROM chapters c
+            WHERE (
+                SELECT COUNT(*)
+                FROM chapter_progress p
+                WHERE p.chapter_id=c.id
+                AND p.status='Completed'
+            )=5
+        """)["n"]
+
+        progress_count = self.read_one("""
+            SELECT COUNT(*) n FROM chapter_progress
+            WHERE status='Completed'
+        """)["n"]
+
+        total_activities = self.read_one(
+            "SELECT COUNT(*) n FROM chapter_progress"
+        )["n"]
+
+        minutes = self.read_one("""
+            SELECT COALESCE(SUM(duration_min),0) n
+            FROM study_sessions
+        """)["n"]
+
+        pending = self.read_one(
+            "SELECT COUNT(*) n FROM tasks WHERE done=0"
+        )["n"]
+
+        percentage = (
+            progress_count / total_activities * 100
+            if total_activities else 0
+        )
+
+        self.dashboard_text.set(
+            f"Chapters fully completed: {completed}/{total}\n"
+            f"Activity completion: {percentage:.1f}%\n"
+            f"Recorded study hours: {minutes / 60:.2f}\n"
+            f"Pending tasks: {pending}\n"
+        )
+
+        self.clear_tree(self.recent_tree)
+
+        rows = self.read("""
+            SELECT s.started_at, sub.name subject,
+                   c.name chapter, s.activity, s.duration_min
+            FROM study_sessions s
+            JOIN subjects sub ON sub.id=s.subject_id
+            JOIN chapters c ON c.id=s.chapter_id
+            ORDER BY s.id DESC LIMIT 10
+        """)
+
+        for r in rows:
+            self.recent_tree.insert("", "end", values=(
+                r["started_at"], r["subject"], r["chapter"],
+                r["activity"], r["duration_min"]
+            ))
+
+    # ---------------- SUBJECTS AND MARKS ----------------
+
+    def build_subjects(self):
+        f = self.subjects_tab
+
+        ttk.Label(
+            f, text="Subjects and Examination Results",
+            font=("Segoe UI", 15, "bold")
+        ).pack(anchor="w")
+
+        self.subject_tree = self.make_tree(
+            f,
+            ("subject", "target", "exams", "average"),
+            ("Subject", "Target Hours", "Exams", "Average %")
+        )
+
+        form = ttk.LabelFrame(f, text="Add Examination Result", padding=10)
+        form.pack(fill="x", pady=10)
+
+        self.mark_subject = tk.StringVar()
+        self.exam_date = tk.StringVar(value=date.today().isoformat())
+        self.exam_score = tk.StringVar()
+        self.exam_max = tk.StringVar(value="100")
+
+        self.mark_subject_cb = self.make_combo(
+            form, "Subject", self.mark_subject, self.subject_names(), 0
+        )
+        self.make_entry(form, "Date", self.exam_date, 1)
+        self.make_entry(form, "Score", self.exam_score, 2)
+        self.make_entry(form, "Maximum", self.exam_max, 3)
+
+        ttk.Button(
+            form, text="Save Exam",
+            command=self.save_exam
+        ).grid(row=0, column=8, padx=8)
+
+        target = ttk.LabelFrame(f, text="Study Target", padding=10)
+        target.pack(fill="x")
+
+        self.target_subject = tk.StringVar()
+        self.target_hours = tk.StringVar(value="20")
+
+        self.target_subject_cb = self.make_combo(
+            target, "Subject", self.target_subject,
+            self.subject_names(), 0
+        )
+        self.make_entry(target, "Target hours", self.target_hours, 1)
+
+        ttk.Button(
+            target, text="Save Target",
+            command=self.save_target
+        ).grid(row=0, column=4, padx=8)
+
+    def refresh_subjects(self):
+        self.clear_tree(self.subject_tree)
+
+        rows = self.read("""
+            SELECT s.id, s.name, s.target_hours,
+                   COUNT(e.id) exams,
+                   CASE
+                     WHEN SUM(e.max_score)>0
+                     THEN ROUND(100.0*SUM(e.score)/SUM(e.max_score),2)
+                     ELSE NULL
+                   END average
+            FROM subjects s
+            LEFT JOIN exams e ON e.subject_id=s.id
+            GROUP BY s.id
+            ORDER BY s.name
+        """)
+
+        for r in rows:
+            self.subject_tree.insert("", "end", values=(
+                r["name"], r["target_hours"], r["exams"],
+                f'{r["average"]}%' if r["average"] is not None else "-"
+            ))
+
+        names = self.subject_names()
+
+        for widget, variable in [
+            (self.mark_subject_cb, self.mark_subject),
+            (self.target_subject_cb, self.target_subject)
+        ]:
+            self.update_combo(widget, variable, names)
+
+    def save_exam(self):
+        try:
+            score = float(self.exam_score.get())
+            maximum = float(self.exam_max.get())
+            date.fromisoformat(self.exam_date.get())
+
+            if maximum <= 0 or score < 0 or score > maximum:
+                raise ValueError
+
+        except ValueError:
+            messagebox.showerror(
+                "Invalid result",
+                "Check the date, score and maximum marks."
+            )
+            return
+
+        sid = self.subject_id(self.mark_subject.get())
+
+        if sid is None:
+            messagebox.showerror("Error", "Select a subject.")
+            return
+
+        self.write("""
+            INSERT INTO exams(subject_id,exam_date,score,max_score)
+            VALUES(?,?,?,?)
+        """, (sid, self.exam_date.get(), score, maximum))
+
+        self.refresh_all()
+        self.exam_score.set("")
+        messagebox.showinfo("Saved", "Examination result saved.")
+
+    def save_target(self):
+        try:
+            hours = float(self.target_hours.get())
+            if hours < 0:
+                raise ValueError
+        except ValueError:
+            messagebox.showerror("Invalid target", "Enter valid hours.")
+            return
+
+        sid = self.subject_id(self.target_subject.get())
+
+        if sid:
+            self.write(
+                "UPDATE subjects SET target_hours=? WHERE id=?",
+                (hours, sid)
+            )
+
+        self.refresh_all()
+
+    # ---------------- CHAPTERS AND TASKS ----------------
+
+    def build_chapters(self):
+        f = self.chapters_tab
+
+        ttk.Label(
+            f, text="Chapter Progress",
+            font=("Segoe UI", 15, "bold")
+        ).pack(anchor="w")
+
+        filter_box = ttk.LabelFrame(f, text="Subject Filter", padding=8)
+        filter_box.pack(fill="x", pady=5)
+
+        self.progress_subject = tk.StringVar()
+        self.progress_chapter = tk.StringVar()
+        self.progress_activity = tk.StringVar(value="Theory")
+        self.progress_status = tk.StringVar(value="In Progress")
+
+        self.progress_subject_cb = self.make_combo(
+            filter_box, "Subject", self.progress_subject,
+            self.subject_names(), 0
+        )
+
+        self.progress_subject_cb.bind(
+            "<<ComboboxSelected>>",
+            lambda e: self.refresh_progress_chapters()
+        )
+
+        self.chapter_tree = self.make_tree(
+            f,
+            ("chapter", "theory", "exercises", "extra", "pyq", "revision", "total"),
+            ("Chapter", "Theory", "Exercises", "Extra Qs", "PYQs", "Revision", "Done")
+        )
+
+        progress = ttk.LabelFrame(
+            f, text="Update Individual Activity", padding=10
+        )
+        progress.pack(fill="x", pady=8)
+
+        self.progress_chapter_cb = self.make_combo(
+            progress, "Chapter", self.progress_chapter, [], 0
+        )
+        self.progress_activity_cb = self.make_combo(
+            progress, "Activity", self.progress_activity, ACTIVITIES, 1
+        )
+        self.progress_status_cb = self.make_combo(
+            progress, "Status", self.progress_status, STATUSES, 2
+        )
+
+        ttk.Button(
+            progress, text="Save Progress",
+            command=self.save_progress
+        ).grid(row=0, column=6, padx=8)
+
+        task = ttk.LabelFrame(f, text="Create Chapter Task", padding=10)
+        task.pack(fill="x", pady=5)
+
+        self.task_subject = tk.StringVar()
+        self.task_chapter = tk.StringVar()
+        self.task_title = tk.StringVar()
+        self.task_minutes = tk.StringVar(value="30")
+        self.task_due = tk.StringVar(value=date.today().isoformat())
+
+        self.task_subject_cb = self.make_combo(
+            task, "Subject", self.task_subject,
+            self.subject_names(), 0
+        )
+        self.task_chapter_cb = self.make_combo(
+            task, "Chapter", self.task_chapter, [], 1
+        )
+
+        self.task_subject_cb.bind(
+            "<<ComboboxSelected>>",
+            lambda e: self.refresh_task_chapters()
+        )
+
+        self.make_entry(task, "Task", self.task_title, 2)
+        self.make_entry(task, "Minutes", self.task_minutes, 3)
+        self.make_entry(task, "Due date", self.task_due, 4)
+
+        ttk.Button(
+            task, text="Add Task",
+            command=self.add_task
+        ).grid(row=0, column=10, padx=8)
+
+        self.task_tree = self.make_tree(
+            f,
+            ("subject", "chapter", "title", "minutes", "due", "status"),
+            ("Subject", "Chapter", "Task", "Minutes", "Due Date", "Status")
+        )
+
+        ttk.Button(
+            f, text="Complete Selected Task",
+            command=self.complete_task
+        ).pack(anchor="e", pady=5)
+
+    def refresh_progress_chapters(self):
+        chapters = self.chapter_names(self.progress_subject.get())
+        self.update_combo(
+            self.progress_chapter_cb,
+            self.progress_chapter,
+            chapters
+        )
+        self.refresh_chapter_tree()
+
+    def refresh_task_chapters(self):
+        chapters = self.chapter_names(self.task_subject.get())
+        self.update_combo(
+            self.task_chapter_cb,
+            self.task_chapter,
+            chapters
+        )
+
+    def refresh_chapter_tree(self):
+        self.clear_tree(self.chapter_tree)
+
+        sid = self.subject_id(self.progress_subject.get())
+        if sid is None:
+            return
+
+        rows = self.read("""
+            SELECT c.id,c.name,
+                SUM(CASE WHEN p.activity='Theory'
+                    AND p.status='Completed' THEN 1 ELSE 0 END) theory,
+                SUM(CASE WHEN p.activity='Exercises'
+                    AND p.status='Completed' THEN 1 ELSE 0 END) exercises,
+                SUM(CASE WHEN p.activity='Extra Questions'
+                    AND p.status='Completed' THEN 1 ELSE 0 END) extra,
+                SUM(CASE WHEN p.activity='PYQs'
+                    AND p.status='Completed' THEN 1 ELSE 0 END) pyq,
+                SUM(CASE WHEN p.activity='Revision'
+                    AND p.status='Completed' THEN 1 ELSE 0 END) revision,
+                SUM(CASE WHEN p.status='Completed'
+                    THEN 1 ELSE 0 END) total
+            FROM chapters c
+            LEFT JOIN chapter_progress p ON p.chapter_id=c.id
+            WHERE c.subject_id=?
+            GROUP BY c.id
+            ORDER BY c.id
+        """, (sid,))
+
+        for r in rows:
+            self.chapter_tree.insert("", "end", values=(
+                r["name"], r["theory"], r["exercises"],
+                r["extra"], r["pyq"], r["revision"],
+                f'{r["total"]}/5'
+            ))
+
+    def save_progress(self):
+        cid = self.chapter_id(
+            self.progress_subject.get(),
+            self.progress_chapter.get()
+        )
+
+        if cid is None:
+            messagebox.showerror("Error", "Select a valid chapter.")
+            return
+
+        activity = self.progress_activity.get()
+        status = self.progress_status.get()
+
+        self.write("""
+            INSERT INTO chapter_progress
+            (chapter_id,activity,status,updated_at)
+            VALUES(?,?,?,?)
+            ON CONFLICT(chapter_id,activity)
+            DO UPDATE SET
+                status=excluded.status,
+                updated_at=excluded.updated_at
+        """, (cid, activity, status, datetime.now().isoformat()))
+
+        self.refresh_all()
+        messagebox.showinfo(
+            "Progress saved",
+            f"{activity} for {self.progress_chapter.get()} is now {status}."
+        )
+
+    def add_task(self):
+        title = self.task_title.get().strip()
+
+        try:
+            minutes = int(self.task_minutes.get())
+            date.fromisoformat(self.task_due.get())
+
+            if minutes <= 0:
+                raise ValueError
+
+        except ValueError:
+            messagebox.showerror(
+                "Invalid task",
+                "Enter a valid positive duration and date (YYYY-MM-DD)."
+            )
+            return
+
+        sid = self.subject_id(self.task_subject.get())
+        cid = self.chapter_id(
+            self.task_subject.get(),
+            self.task_chapter.get()
+        )
+
+        if not sid or not cid or not title:
+            messagebox.showerror(
+                "Missing information",
+                "Select a subject, chapter and enter a task name."
+            )
+            return
+
+        self.write("""
+            INSERT INTO tasks
+            (subject_id,chapter_id,title,minutes,due_date,created_at)
+            VALUES(?,?,?,?,?,?)
+        """, (
+            sid, cid, title, minutes,
+            self.task_due.get(), datetime.now().isoformat()
+        ))
+
+        self.task_title.set("")
+        self.refresh_all()
+
+    def refresh_tasks(self):
+        self.clear_tree(self.task_tree)
+
+        rows = self.read("""
+            SELECT t.id,s.name subject,c.name chapter,
+                   t.title,t.minutes,t.due_date,t.done
+            FROM tasks t
+            JOIN subjects s ON s.id=t.subject_id
+            JOIN chapters c ON c.id=t.chapter_id
+            ORDER BY t.done,t.due_date,t.id
+        """)
+
+        for r in rows:
+            self.task_tree.insert(
+                "", "end", iid=str(r["id"]),
+                values=(
+                    r["subject"], r["chapter"], r["title"],
+                    r["minutes"], r["due_date"],
+                    "Completed" if r["done"] else "Pending"
+                )
+            )
+
+    def complete_task(self):
+        selected = self.task_tree.selection()
+
+        if not selected:
+            messagebox.showwarning("Select task", "Select a task first.")
+            return
+
+        self.write(
+            "UPDATE tasks SET done=1 WHERE id=?",
+            (int(selected[0]),)
+        )
+
+        self.refresh_all()
+
+    # ---------------- STUDY SESSIONS ----------------
+
+    def build_sessions(self):
+        f = self.sessions_tab
+
+        ttk.Label(
+            f, text="Study Session Manager",
+            font=("Segoe UI", 15, "bold")
+        ).pack(anchor="w")
+
+        form = ttk.LabelFrame(
+            f, text="Choose Your Study Session", padding=12
+        )
+        form.pack(fill="x", pady=10)
+
+        self.session_subject = tk.StringVar()
+        self.session_chapter = tk.StringVar()
+        self.session_activity = tk.StringVar(value="Theory")
+        self.session_planned = tk.StringVar(value="45")
+
+        self.session_subject_cb = self.make_combo(
+            form, "Subject", self.session_subject,
+            self.subject_names(), 0
+        )
+
+        self.session_chapter_cb = self.make_combo(
+            form, "Chapter", self.session_chapter, [], 1
+        )
+
+        self.session_activity_cb = self.make_combo(
+            form, "Activity", self.session_activity,
+            ACTIVITIES, 2
+        )
+
+        self.make_entry(form, "Planned minutes", self.session_planned, 3)
+
+        self.session_subject_cb.bind(
+            "<<ComboboxSelected>>",
+            lambda e: self.refresh_session_chapters()
+        )
+
+        self.session_label = tk.StringVar(value="No active session")
+
+        ttk.Label(
+            f, textvariable=self.session_label,
+            font=("Segoe UI", 11, "bold")
+        ).pack(anchor="w", pady=10)
+
+        buttons = ttk.Frame(f)
+        buttons.pack(anchor="w")
+
+        ttk.Button(
+            buttons, text="Start Session",
+            command=self.start_session
+        ).pack(side="left", padx=4)
+
+        ttk.Button(
+            buttons, text="End Session",
+            command=self.end_session
+        ).pack(side="left", padx=4)
+
+        ttk.Label(
+            f, text="Session History",
+            font=("Segoe UI", 12, "bold")
+        ).pack(anchor="w", pady=(20, 5))
+
+        self.session_tree = self.make_tree(
+            f,
+            ("date", "subject", "chapter", "activity", "duration", "focus"),
+            ("Started", "Subject", "Chapter", "Activity", "Minutes", "Focus")
+        )
+
+    def refresh_session_chapters(self):
+        chapters = self.chapter_names(self.session_subject.get())
+        self.update_combo(
+            self.session_chapter_cb,
+            self.session_chapter,
+            chapters
+        )
+
+    def start_session(self):
+        if self.active_session:
+            messagebox.showwarning(
+                "Session active",
+                "End the current session first."
+            )
+            return
+
+        sid = self.subject_id(self.session_subject.get())
+        cid = self.chapter_id(
+            self.session_subject.get(),
+            self.session_chapter.get()
+        )
+
+        try:
+            planned = int(self.session_planned.get())
+            if planned <= 0:
+                raise ValueError
+        except ValueError:
+            messagebox.showerror("Invalid duration", "Enter positive minutes.")
+            return
+
+        if not sid or not cid:
+            messagebox.showerror(
+                "Missing selection",
+                "Select a subject and chapter."
+            )
+            return
+
+        started = datetime.now()
+
+        session_id = self.write("""
+            INSERT INTO study_sessions
+            (subject_id,chapter_id,activity,started_at)
+            VALUES(?,?,?,?)
+        """, (
+            sid, cid, self.session_activity.get(),
+            started.isoformat(timespec="seconds")
+        ))
+
+        self.active_session = {
+            "id": session_id,
+            "started": started,
+            "planned": planned
+        }
+
+        self.session_label.set(
+            f"ACTIVE | {self.session_subject.get()} | "
+            f"{self.session_chapter.get()} | "
+            f"{self.session_activity.get()} | {started:%H:%M:%S}"
+        )
+
+        self.refresh_sessions()
+
+    def end_session(self):
+        if not self.active_session:
+            messagebox.showwarning(
+                "No active session",
+                "Start a session first."
+            )
+            return
+
+        now = datetime.now()
+        started = self.active_session["started"]
+
+        minutes = round(
+            (now - started).total_seconds() / 60, 2
+        )
+
+        self.write("""
+            UPDATE study_sessions
+            SET ended_at=?,duration_min=?
+            WHERE id=?
+        """, (
+            now.isoformat(timespec="seconds"),
+            minutes,
+            self.active_session["id"]
+        ))
+
+        self.active_session = None
+        self.session_label.set(
+            f"Session completed | Recorded time: {minutes} minutes"
+        )
+
+        self.refresh_all()
+
+    def refresh_sessions(self):
+        self.clear_tree(self.session_tree)
+
+        rows = self.read("""
+            SELECT s.id,s.started_at,s.duration_min,s.avg_focus,
+                   sub.name subject,c.name chapter,s.activity
+            FROM study_sessions s
+            JOIN subjects sub ON sub.id=s.subject_id
+            JOIN chapters c ON c.id=s.chapter_id
+            ORDER BY s.id DESC LIMIT 100
+        """)
+
+        for r in rows:
+            self.session_tree.insert("", "end", values=(
+                r["started_at"], r["subject"], r["chapter"],
+                r["activity"], r["duration_min"], r["avg_focus"]
+            ))
+
+    # ---------------- FOCUS MONITOR ----------------
+
+    def build_focus(self):
+        f = self.focus_tab
+
+        ttk.Label(
+            f, text="Focus Monitor",
+            font=("Segoe UI", 15, "bold")
+        ).pack(anchor="w")
+
+        ttk.Label(
+            f,
+            text=(
+                "Optional integration with your existing focus_monitor.py. "
+                "Start a study session before launching the monitor."
+            ),
+            wraplength=850
+        ).pack(anchor="w", pady=10)
+
+        ttk.Button(
+            f, text="Launch Monitor",
+            command=self.launch_monitor
+        ).pack(anchor="w", pady=5)
+
+        ttk.Button(
+            f, text="Stop Monitor",
+            command=self.stop_monitor
+        ).pack(anchor="w", pady=5)
+
+        ttk.Button(
+            f, text="Import Monitor Results",
+            command=self.import_monitor
+        ).pack(anchor="w", pady=5)
+
+        self.monitor_label = tk.StringVar(value="Monitor not running")
+
+        ttk.Label(
+            f, textvariable=self.monitor_label
+        ).pack(anchor="w", pady=10)
+
+    def monitor_ids(self):
+        path = BASE / "sessions_summary.csv"
+        result = set()
+
+        if not path.exists():
+            return result
+
+        try:
+            with path.open(
+                newline="", encoding="utf-8-sig"
+            ) as file:
+                for row in csv.DictReader(file):
+                    if row.get("session"):
+                        result.add(row["session"])
+        except (OSError, csv.Error):
+            pass
+
+        return result
+
+    def launch_monitor(self):
+        if not self.active_session:
+            messagebox.showwarning(
+                "Start a session",
+                "Start a study session before launching the monitor."
+            )
+            return
+
+        if not MONITOR.exists():
+            messagebox.showerror(
+                "Missing file",
+                f"Cannot find {MONITOR.name} in {BASE}."
+            )
+            return
+
+        if self.monitor_process and self.monitor_process.poll() is None:
+            messagebox.showinfo("Already running", "Monitor is already running.")
+            return
+
+        self.monitor_before = self.monitor_ids()
+
+        try:
+            self.monitor_process = subprocess.Popen(
+                [sys.executable, str(MONITOR), "--show", "--no-popup"],
+                cwd=str(BASE)
+            )
+            self.monitor_label.set("Monitor launched.")
+        except Exception as error:
+            messagebox.showerror("Monitor error", str(error))
+
+    def stop_monitor(self):
+        if not MONITOR.exists():
+            messagebox.showerror("Missing file", "Focus monitor file not found.")
+            return
+
+        try:
+            subprocess.Popen(
+                [sys.executable, str(MONITOR), "--stop"],
+                cwd=str(BASE)
+            )
+            self.monitor_label.set(
+                "Stop command sent. Wait for monitor to finish."
+            )
+        except Exception as error:
+            messagebox.showerror("Monitor error", str(error))
+
+    def import_monitor(self):
+        if not self.active_session:
+            messagebox.showwarning(
+                "No active session",
+                "The linked study session must still be active."
+            )
+            return
+
+        path = BASE / "sessions_summary.csv"
+
+        if not path.exists():
+            messagebox.showerror(
+                "Missing results",
+                "sessions_summary.csv does not exist."
+            )
+            return
+
+        try:
+            with path.open(
+                newline="", encoding="utf-8-sig"
+            ) as file:
+                rows = list(csv.DictReader(file))
+        except (OSError, csv.Error) as error:
+            messagebox.showerror("CSV error", str(error))
+            return
+
+        new_rows = [
+            r for r in rows
+            if r.get("session")
+            and r["session"] not in self.monitor_before
+        ]
+
+        if not new_rows:
+            messagebox.showinfo(
+                "No new results",
+                "No new monitor session was found."
+            )
+            return
+
+        row = new_rows[-1]
+
+        try:
+            duration = float(row.get("length_min") or 0)
+            focus = float(row.get("avg_focus") or 0)
+            distractions = int(float(row.get("distractions") or 0))
+            yawns = int(float(row.get("yawns") or 0))
+            drowsiness = int(float(row.get("drowsiness") or 0))
+        except (ValueError, TypeError):
+            messagebox.showerror(
+                "Invalid data",
+                "The monitor CSV contains invalid numeric values."
+            )
+            return
+
+        monitor_id = row["session"]
+
+        self.write("""
+            UPDATE study_sessions
+            SET duration_min=?,avg_focus=?,distractions=?,
+                yawns=?,drowsiness=?,source='Focus Monitor',
+                monitor_session=?
+            WHERE id=?
+        """, (
+            duration, focus, distractions, yawns,
+            drowsiness, monitor_id,
+            self.active_session["id"]
+        ))
+
+        self.monitor_before.add(monitor_id)
+        self.monitor_label.set("Monitor results imported.")
+
+        self.refresh_all()
+
+        messagebox.showinfo(
+            "Imported",
+            "Monitor results have been linked to your active session."
+        )
+
+    # ---------------- TIMETABLE ----------------
+
+    def build_timetable(self):
+        f = self.timetable_tab
+
+        ttk.Label(
+            f, text="Daily Timetable Generator",
+            font=("Segoe UI", 15, "bold")
+        ).pack(anchor="w")
+
+        form = ttk.LabelFrame(
+            f, text="Schedule Settings", padding=10
+        )
+        form.pack(fill="x", pady=10)
+
+        self.schedule_date = tk.StringVar(value=date.today().isoformat())
+        self.schedule_start = tk.StringVar(value="16:00")
+        self.schedule_end = tk.StringVar(value="21:00")
+        self.schedule_break = tk.StringVar(value="5")
+
+        self.make_entry(form, "Date", self.schedule_date, 0)
+        self.make_entry(form, "Start", self.schedule_start, 1)
+        self.make_entry(form, "End", self.schedule_end, 2)
+        self.make_entry(form, "Break minutes", self.schedule_break, 3)
+
+        ttk.Button(
+            form, text="Generate Timetable",
+            command=self.generate_timetable
+        ).grid(row=0, column=8, padx=8)
+
+        self.timetable_tree = self.make_tree(
+            f,
+            ("start", "end", "subject", "chapter", "task"),
+            ("Start", "End", "Subject", "Chapter", "Task")
+        )
+
+    def generate_timetable(self):
+        try:
+            target = date.fromisoformat(self.schedule_date.get())
+            start = datetime.strptime(self.schedule_start.get(), "%H:%M")
+            end = datetime.strptime(self.schedule_end.get(), "%H:%M")
+            break_minutes = int(self.schedule_break.get())
+
+            if end <= start or break_minutes < 0:
+                raise ValueError
+
+        except ValueError:
+            messagebox.showerror(
+                "Invalid schedule",
+                "Check the date, times and break duration."
+            )
+            return
+
+        available = int((end - start).total_seconds() // 60)
+        cursor = start
+        scheduled = 0
+
+        tasks = self.read("""
+            SELECT t.id,t.title,t.minutes,t.subject_id,t.chapter_id,
+                   s.name subject,c.name chapter
+            FROM tasks t
+            JOIN subjects s ON s.id=t.subject_id
+            JOIN chapters c ON c.id=t.chapter_id
+            WHERE t.done=0
+            ORDER BY
+                CASE WHEN t.due_date IS NULL THEN 1 ELSE 0 END,
+                t.due_date,t.id
+        """)
+
+        with db_connect() as con:
+            con.execute(
+                "DELETE FROM timetable WHERE study_date=?",
+                (target.isoformat(),)
+            )
+
+            for task in tasks:
+                required = task["minutes"]
+
+                if required > available:
+                    continue
+
+                finish = cursor + timedelta(minutes=required)
+
+                con.execute("""
+                    INSERT INTO timetable
+                    (study_date,start_time,end_time,subject_id,chapter_id,task)
+                    VALUES(?,?,?,?,?,?)
+                """, (
+                    target.isoformat(),
+                    cursor.strftime("%H:%M"),
+                    finish.strftime("%H:%M"),
+                    task["subject_id"],
+                    task["chapter_id"],
+                    task["title"]
+                ))
+
+                cursor = finish + timedelta(minutes=break_minutes)
+                available -= required + break_minutes
+                scheduled += 1
+
+        self.refresh_timetable(target.isoformat())
+
+        messagebox.showinfo(
+            "Timetable generated",
+            f"{scheduled} tasks scheduled."
+        )
+
+    def refresh_timetable(self, target=None):
+        self.clear_tree(self.timetable_tree)
+
+        target = target or date.today().isoformat()
+
+        rows = self.read("""
+            SELECT t.*,s.name subject,c.name chapter
+            FROM timetable t
+            JOIN subjects s ON s.id=t.subject_id
+            JOIN chapters c ON c.id=t.chapter_id
+            WHERE t.study_date=?
+            ORDER BY t.start_time
+        """, (target,))
+
+        for r in rows:
+            self.timetable_tree.insert("", "end", values=(
+                r["start_time"], r["end_time"],
+                r["subject"], r["chapter"], r["task"]
+            ))
+
+    # ---------------- REFRESH ----------------
+
+    def refresh_all(self):
+        self.refresh_subjects()
+        self.refresh_dashboard()
+        self.refresh_progress_chapters()
+        self.refresh_task_chapters()
+        self.refresh_tasks()
+        self.refresh_session_chapters()
+        self.refresh_sessions()
+        self.refresh_timetable()
+
+
+# ---------------------------------------------------------
+# START
+# ---------------------------------------------------------
+
+if __name__ == "__main__":
+    try:
+        initialise_database()
+
+        print("Database:", DB.resolve())
+
+        root = tk.Tk()
+        app = StudyPlanner(root)
+        root.mainloop()
+
+    except sqlite3.Error as error:
+        messagebox.showerror(
+            "Database Error",
+            f"SQLite reported an error:\n{error}"
+        )
+    except Exception as error:
+        print("Application error:", error)
+        raise

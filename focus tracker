@@ -1,0 +1,942 @@
+"""
+Focus Monitor - background webcam focus / drowsiness tracker
+(MediaPipe Face Landmarker + OpenCV)
+
+Note-taking aware: after the screen calibration it asks you to write in your
+notebook for a few seconds, so looking down at your notes counts as focused work.
+Every distraction is recorded as a short key point (when, how long, why).
+
+Runs with NO window by default. It logs a session from launch until you stop it,
+then writes and shows a summary.
+
+Run (no console window on Windows):   pythonw focus_monitor.py
+Run with a console to see errors:     python focus_monitor.py
+Run with a live preview window:       python focus_monitor.py --show   (q = quit, c = recalibrate)
+Stop a background instance cleanly:   python focus_monitor.py --stop
+
+Optional system-tray icon (Show summary / Recalibrate / Stop):
+    pip install pystray pillow
+
+Output, per session, in ./sessions/<date_time>/ :
+    events.csv    every alert (yawn, drowsiness, distraction, ...)
+    samples.csv   focus score sampled every few seconds (for graphing)
+    summary.txt   the end-of-session summary
+    notes.txt     one key point per distraction
+and one row per session appended to ./sessions_summary.csv
+"""
+import argparse
+import csv
+import ctypes
+import os
+import signal
+import sys
+import threading
+import time
+import traceback
+import urllib.request
+from collections import Counter, deque
+from datetime import datetime
+
+import cv2
+import mediapipe as mp
+import numpy as np
+from mediapipe.tasks import python
+from mediapipe.tasks.python import vision
+
+# --------------------------------------------------------------------------
+# Paths (absolute, so it works no matter where it is launched from)
+# --------------------------------------------------------------------------
+BASE = os.path.dirname(os.path.abspath(__file__))
+MODEL_PATH = os.path.join(BASE, "face_landmarker.task")
+MODEL_URL = ("https://storage.googleapis.com/mediapipe-models/face_landmarker/"
+             "face_landmarker/float16/latest/face_landmarker.task")
+SESSIONS_DIR = os.path.join(BASE, "sessions")
+MASTER_CSV = os.path.join(BASE, "sessions_summary.csv")
+STOP_FLAG = os.path.join(BASE, "stop.flag")
+ERROR_LOG = os.path.join(BASE, "error.log")
+
+# --------------------------------------------------------------------------
+# Config
+# --------------------------------------------------------------------------
+TARGET_FPS = 15
+SAMPLE_INTERVAL = 5.0     # seconds between rows in samples.csv
+
+# Calibration
+CALIBRATION_SECONDS = 3.0
+EAR_RATIO = 0.70          # closed-eye threshold = 70% of your open-eye EAR
+EAR_CLIP = (0.10, 0.25)
+MAR_MARGIN = 0.50         # yawn threshold = your closed-mouth MAR + this
+MAR_CLIP = (0.35, 0.80)
+EAR_THRESHOLD = 0.20      # fallbacks until calibrated
+MAR_THRESHOLD = 0.55
+
+# Yawn / drowsiness
+YAWN_DURATION = 1.0
+DROWSINESS_DURATION = 2.0
+PERCLOS_WINDOW = 60.0
+PERCLOS_ALERT = 0.20
+PERCLOS_MIN_SPAN = 20.0
+BLINK_MAX_SECONDS = 0.6
+
+# Distraction (relative to YOUR calibrated baseline)
+YAW_LIMIT_DEG = 20
+PITCH_UP_LIMIT_DEG = 15       # Looking upward beyond this may be distraction
+GAZE_H_LIMIT = 0.35
+GAZE_UP_LIMIT = 0.35         # Looking upward with the eyes
+DISTRACTION_SECONDS = 2.5
+SMOOTHING = 0.3
+
+# Break reminders
+DISTRACTION_BREAK_COUNT = 5       # 5 distraction events
+DISTRACTION_BREAK_WINDOW = 600.0  # within 10 minutes
+YAWN_BREAK_COUNT = 5              # 5 yawns
+YAWN_BREAK_WINDOW = 300.0         # within 5 minutes
+BREAK_REMINDER_COOLDOWN = 900.0   # do not repeat for 15 minutes
+
+NO_FACE_SECONDS = 3.0
+
+# Note-taking
+PITCH_DOWN_SIGN = 1.0        # +1: head-down raises pitch (re-measured by the notebook calibration)
+NOTE_DELAY_SECONDS = 3.0     # time to pick up the pen after closing the prompt
+NOTE_CALIBRATION_SECONDS = 6.0
+NOTE_PITCH_DEFAULT = 25.0    # used if the notebook calibration is skipped or fails
+NOTE_ENTER_DEG = 8.0         # head this far down...
+NOTE_ENTER_GAZE = 0.30       # ...or eyes this far down = looking at the desk
+NOTE_EXTRA_DOWN_DEG = 20.0   # further below your notebook than this = lap / phone
+NOTE_YAW_MARGIN_DEG = 20.0
+NOTE_EAR_RATIO = 0.60        # eyelids drop when looking down, so "closed" must be lower
+NOTE_EAR_FLOOR = 0.07
+NOTE_FACE_LOST_GRACE = 20.0  # bent over the page, the face can leave view for a while
+IDLE_WINDOW = 10.0           # head down and motionless (not writing)...
+IDLE_SECONDS = 45.0          # ...for this long counts as zoned out
+IDLE_STD = (0.8, 0.8, 0.04, 0.04)   # yaw deg, pitch deg, gazeH, gazeV
+
+# Phone detection (only sees a phone that is inside the camera picture)
+PHONE_MODEL_PATH = os.path.join(BASE, "efficientdet_lite0.tflite")
+PHONE_MODEL_URL = ("https://storage.googleapis.com/mediapipe-models/object_detector/"
+                   "efficientdet_lite0/float16/latest/efficientdet_lite0.tflite")
+PHONE_SCORE = 0.40
+PHONE_CHECK_INTERVAL = 0.5
+KEY_POINTS_IN_SUMMARY = 12
+
+# Sound
+SOUND_ENABLED = False
+BEEP_COOLDOWN = 5.0
+
+# Summary bands
+FOCUS_GOOD = 70
+FOCUS_LOW = 40
+CHUNK_MINUTES = 10
+
+# Landmark indices
+UPPER_LIP, LOWER_LIP, LEFT_CORNER, RIGHT_CORNER = 13, 14, 78, 308
+LEFT_EYE = dict(upper=159, lower=145, left=33, right=133)
+RIGHT_EYE = dict(upper=386, lower=374, left=362, right=263)
+
+GREEN, RED, ORANGE, CYAN = (0, 255, 0), (0, 0, 255), (0, 165, 255), (255, 255, 0)
+
+
+# --------------------------------------------------------------------------
+# Small helpers
+# --------------------------------------------------------------------------
+def fmt(sec):
+    sec = int(round(sec))
+    h, rem = divmod(sec, 3600)
+    m, s = divmod(rem, 60)
+    if h:
+        return f"{h}h {m:02d}m"
+    if m:
+        return f"{m}m {s:02d}s"
+    return f"{s}s"
+
+
+def popup(title, text):
+    """Message box on Windows, console print elsewhere. Never raises."""
+    try:
+        if os.name == "nt":
+            ctypes.windll.user32.MessageBoxW(0, text, title, 0x40 | 0x40000)
+        else:
+            print(f"\n{title}\n{text}")
+    except Exception:
+        pass
+
+
+_last_alert = 0.0
+
+
+def beep(kind="alert"):
+    """Non-blocking beep. 'alert' respects the cooldown; 'start'/'ready' always play."""
+    global _last_alert
+    if not SOUND_ENABLED:
+        return
+    now = time.time()
+    if kind == "alert":
+        if now - _last_alert < BEEP_COOLDOWN:
+            return
+        _last_alert = now
+    patterns = {"alert": [(1000, 300)], "start": [(600, 250)], "ready": [(900, 150), (1300, 150)]}
+
+    def _play():
+        try:
+            import winsound
+            for freq, ms in patterns[kind]:
+                winsound.Beep(freq, ms)
+        except ImportError:
+            if sys.stdout:
+                sys.stdout.write("\a")
+                sys.stdout.flush()
+
+    threading.Thread(target=_play, daemon=True).start()
+
+
+def build_landmarker():
+    if not os.path.exists(MODEL_PATH) or os.path.getsize(MODEL_PATH) < 1_000_000:
+        urllib.request.urlretrieve(MODEL_URL, MODEL_PATH)
+    with open(MODEL_PATH, "rb") as f:          # buffer avoids Windows file-path bugs
+        model_data = f.read()
+    options = vision.FaceLandmarkerOptions(
+        base_options=python.BaseOptions(model_asset_buffer=model_data),
+        running_mode=vision.RunningMode.VIDEO,
+        num_faces=1,
+        min_face_detection_confidence=0.5,
+        min_face_presence_confidence=0.5,
+        min_tracking_confidence=0.5,
+        output_face_blendshapes=True,
+        output_facial_transformation_matrixes=True,
+    )
+    return vision.FaceLandmarker.create_from_options(options)
+
+
+def pt(lm, i, w, h):
+    return np.array([lm[i].x * w, lm[i].y * h])
+
+
+def ratio(lm, a, b, c, d, w, h):
+    """dist(a,b) / dist(c,d) in pixels (used for both EAR and MAR)."""
+    return np.linalg.norm(pt(lm, a, w, h) - pt(lm, b, w, h)) / (
+        np.linalg.norm(pt(lm, c, w, h) - pt(lm, d, w, h)) + 1e-6)
+
+
+def eye_ratio(lm, e, w, h):
+    return ratio(lm, e["upper"], e["lower"], e["left"], e["right"], w, h)
+
+
+def wrap(a):
+    return (a + 180) % 360 - 180
+
+
+def head_pose_deg(matrix):
+    R = np.array(matrix)[:3, :3]
+    R = R / np.linalg.norm(R, axis=0)          # strip scale
+    pitch = np.degrees(np.arctan2(R[2, 1], R[2, 2]))
+    yaw = np.degrees(np.arctan2(-R[2, 0], np.hypot(R[2, 1], R[2, 2])))
+    return yaw, pitch
+
+
+def gaze_offset(blendshapes):
+    b = {c.category_name: c.score for c in blendshapes}
+    horiz = ((b["eyeLookInLeft"] + b["eyeLookOutRight"])
+             - (b["eyeLookOutLeft"] + b["eyeLookInRight"])) / 2
+    vert = ((b["eyeLookUpLeft"] + b["eyeLookUpRight"])
+            - (b["eyeLookDownLeft"] + b["eyeLookDownRight"])) / 2
+    return horiz, vert
+
+
+def build_phone_detector():
+    """Optional: returns None (and monitoring continues) if it cannot be loaded."""
+    try:
+        if not os.path.exists(PHONE_MODEL_PATH) or os.path.getsize(PHONE_MODEL_PATH) < 1_000_000:
+            urllib.request.urlretrieve(PHONE_MODEL_URL, PHONE_MODEL_PATH)
+        with open(PHONE_MODEL_PATH, "rb") as f:
+            data = f.read()
+        return vision.ObjectDetector.create_from_options(vision.ObjectDetectorOptions(
+            base_options=python.BaseOptions(model_asset_buffer=data),
+            running_mode=vision.RunningMode.IMAGE,
+            category_allowlist=["cell phone"],
+            score_threshold=PHONE_SCORE))
+    except Exception:
+        with open(ERROR_LOG, "a", encoding="utf-8") as f:
+            f.write(f"{datetime.now()} phone detection disabled\n{traceback.format_exc()}\n")
+        return None
+
+
+def default_note_profile():
+    return dict(sign=PITCH_DOWN_SIGN, down=NOTE_PITCH_DEFAULT, yaw=0.0, gh=0.0, ear=None)
+
+
+def make_note_profile(samples, baseline):
+    """samples: [ear, yaw, pitch, gh, gv] while writing. Returns None if you never looked down."""
+    ear, yaw, pitch, gh, gv = np.median(samples, axis=0)
+    d_yaw, d_pitch = wrap(yaw - baseline[0]), wrap(pitch - baseline[1])
+    head_moved = abs(d_pitch) >= 6.0
+    if not head_moved and gv - baseline[3] > -0.15:
+        return None
+    sign = float(np.sign(d_pitch)) if head_moved else PITCH_DOWN_SIGN
+    return dict(sign=sign, down=max(float(d_pitch * sign), 0.0), yaw=float(d_yaw),
+                gh=float(gh - baseline[2]), ear=float(ear))
+
+
+def classify(d_yaw, down, d_gh, d_gv, notes):
+    """Return (state, reason). state is 'screen', 'notes' or 'away'. down > 0 = head lowered."""
+    enter = min(NOTE_ENTER_DEG, max(notes["down"] * 0.5, 4.0))
+    looking_down = down >= enter or -d_gv >= NOTE_ENTER_GAZE
+    if looking_down:
+        if down > notes["down"] + NOTE_EXTRA_DOWN_DEG:
+            return "away", "head far below the notebook (lap or phone?)"
+        low = min(0.0, notes["yaw"]) - NOTE_YAW_MARGIN_DEG
+        high = max(0.0, notes["yaw"]) + NOTE_YAW_MARGIN_DEG
+        if not low <= d_yaw <= high:
+            return "away", "looking down and to the side, away from the notebook"
+        if abs(d_gh) > GAZE_H_LIMIT and abs(d_gh - notes["gh"]) > GAZE_H_LIMIT:
+            return "away", "eyes off to the side of the notebook"
+        return "notes", ""
+    if abs(d_yaw) > YAW_LIMIT_DEG:
+        return "away", "head turned to the side"
+    if down < -PITCH_UP_LIMIT_DEG or d_gv > GAZE_UP_LIMIT:
+        return "away", "looking up (daydreaming or thinking?)"
+    if abs(d_gh) > GAZE_H_LIMIT:
+        return "away", "eyes off to the side"
+    return "screen", ""
+
+
+def eye_threshold(ear_thr, state_is_down, notes):
+    if not state_is_down:
+        return ear_thr
+    lowered = notes["ear"] * NOTE_EAR_RATIO if notes["ear"] else ear_thr * 0.7
+    return max(NOTE_EAR_FLOOR, min(ear_thr, lowered))
+
+
+class HoldTimer:
+    """Active once a condition has held continuously for `duration` seconds."""
+
+    def __init__(self, duration):
+        self.duration, self.start, self.active = duration, None, False
+
+    def update(self, condition, now):
+        fired = False
+        if condition:
+            if self.start is None:
+                self.start = now
+            if not self.active and now - self.start >= self.duration:
+                self.active, fired = True, True
+        else:
+            self.start, self.active = None, False
+        return self.active, fired
+
+    def reset(self):
+        self.start, self.active = None, False
+
+
+# --------------------------------------------------------------------------
+# Session: logs everything from launch until closing, builds the summary
+# --------------------------------------------------------------------------
+class Session:
+    def __init__(self):
+        self.start = time.time()
+        self.id = datetime.now().strftime("%Y-%m-%d_%H%M%S")
+        self.dir = os.path.join(SESSIONS_DIR, self.id)
+        os.makedirs(self.dir, exist_ok=True)
+
+        self.events_f = open(os.path.join(self.dir, "events.csv"), "w", newline="", encoding="utf-8")
+        self.events_w = csv.writer(self.events_f)
+        self.events_w.writerow(["timestamp", "elapsed_s", "event", "detail"])
+        self.samples_f = open(os.path.join(self.dir, "samples.csv"), "w", newline="", encoding="utf-8")
+        self.samples_w = csv.writer(self.samples_f)
+        self.samples_w.writerow(["timestamp", "elapsed_s", "focus", "perclos", "ear", "mar",
+                                 "distraction_score", "blinks_per_min", "state"])
+
+        self.counts = {}
+        self.tracked = 0.0            # seconds with a face visible and calibrated
+        self.no_face_time = 0.0
+        self.distracted_time = 0.0
+        self.focus_weighted = 0.0
+        self.min_focus = 100.0
+        self.band = {"good": 0.0, "medium": 0.0, "low": 0.0}
+        self.streak = 0.0
+        self.longest_streak = 0.0
+        self.max_perclos = 0.0
+        self.blinks = 0
+        self.samples = []             # (elapsed_s, focus)
+        self.note_time = 0.0
+        self.key_points = []          # dicts: at, seconds, reason
+        self.episode = None
+
+    def log(self, event, detail=""):
+        self.counts[event] = self.counts.get(event, 0) + 1
+        self.events_w.writerow([datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                                f"{time.time() - self.start:.0f}", event, detail])
+        self.events_f.flush()
+        print(f"[{event}] {datetime.now():%H:%M:%S} {detail}".rstrip())
+
+    def tick(self, dt, focus, distracted, perclos):
+        self.tracked += dt
+        self.focus_weighted += focus * dt
+        self.min_focus = min(self.min_focus, focus)
+        self.max_perclos = max(self.max_perclos, perclos)
+        key = "good" if focus >= FOCUS_GOOD else "medium" if focus >= FOCUS_LOW else "low"
+        self.band[key] += dt
+        if focus >= FOCUS_GOOD:
+            self.streak += dt
+            self.longest_streak = max(self.longest_streak, self.streak)
+        else:
+            self.streak = 0.0
+        if distracted:
+            self.distracted_time += dt
+
+    def begin_episode(self, reason, started):
+        if self.episode is None:
+            self.episode = dict(at=started, reason=reason)
+
+    def end_episode(self, ended):
+        if self.episode is None:
+            return
+        ep, self.episode = self.episode, None
+        ep["seconds"] = max(ended - ep["at"], 0.0)
+        self.key_points.append(ep)
+        with open(os.path.join(self.dir, "notes.txt"), "a", encoding="utf-8") as f:
+            f.write(self.key_point_line(ep) + "\n")
+
+    def key_point_line(self, ep):
+        clock = datetime.fromtimestamp(ep["at"]).strftime("%H:%M:%S")
+        return (f"- {clock} ({fmt(ep['at'] - self.start)} in), {fmt(ep['seconds'])}: "
+                f"{ep['reason']}")
+
+    def away(self, dt):
+        self.no_face_time += dt
+        self.streak = 0.0
+
+    def sample(self, focus, perclos, ear, mar, dscore, blinks_pm, state):
+        el = time.time() - self.start
+        self.samples.append((el, focus))
+        self.samples_w.writerow([datetime.now().strftime("%H:%M:%S"), f"{el:.0f}", f"{focus:.0f}",
+                                 f"{perclos:.3f}", f"{ear:.3f}", f"{mar:.3f}",
+                                 f"{dscore:.2f}", blinks_pm, state])
+        self.samples_f.flush()
+
+    def avg_focus(self):
+        return self.focus_weighted / self.tracked if self.tracked > 0 else 0.0
+
+    def summary_text(self):
+        now = time.time()
+        length = now - self.start
+        c = self.counts
+        lines = [
+            "FOCUS SESSION SUMMARY",
+            "=" * 40,
+            f"Started        : {datetime.fromtimestamp(self.start):%Y-%m-%d %H:%M:%S}",
+            f"Ended / now    : {datetime.fromtimestamp(now):%Y-%m-%d %H:%M:%S}",
+            f"Session length : {fmt(length)}",
+            f"Tracked time   : {fmt(self.tracked)} (face visible, calibrated)",
+            f"Away from cam  : {fmt(self.no_face_time)} ({c.get('NO_FACE', 0)} times)",
+            "",
+        ]
+        if self.tracked > 0:
+            t = self.tracked
+            lines += [
+                f"Average focus  : {self.avg_focus():.0f}/100   (lowest {self.min_focus:.0f})",
+                f"Time at focus  : good (>={FOCUS_GOOD}) {self.band['good'] / t:.0%} | "
+                f"medium {self.band['medium'] / t:.0%} | low (<{FOCUS_LOW}) {self.band['low'] / t:.0%}",
+                f"Longest focused streak : {fmt(self.longest_streak)}",
+                "",
+            ]
+        else:
+            lines += ["Not enough tracked time for focus statistics.", ""]
+        blinks_pm = f"{self.blinks / (self.tracked / 60):.0f}" if self.tracked >= 30 else "n/a"
+        lines += [
+            f"Note-taking    : {fmt(self.note_time)} (counted as focused)",
+            f"Distractions   : {c.get('DISTRACTION', 0)}  (total {fmt(self.distracted_time)})",
+            f"Yawns          : {c.get('YAWN', 0)}",
+            f"Drowsiness     : {c.get('DROWSINESS', 0)} long eye closures, "
+            f"{c.get('PERCLOS', 0)} fatigue (PERCLOS) alerts, peak PERCLOS {self.max_perclos:.0%}",
+            f"Blinks / min   : {blinks_pm}",
+        ]
+        if self.samples:
+            span = CHUNK_MINUTES * 60
+            chunks = {}
+            for el, f in self.samples:
+                chunks.setdefault(int(el // span), []).append(f)
+            lines += ["", f"Focus by {CHUNK_MINUTES} minutes:"]
+            for k in sorted(chunks):
+                avg = sum(chunks[k]) / len(chunks[k])
+                bar = "#" * int(avg / 5)
+                lines.append(f"  {k * CHUNK_MINUTES:>3}-{(k + 1) * CHUNK_MINUTES:<3} min  {avg:3.0f}  {bar}")
+        if self.key_points:
+            totals = Counter()
+            for ep in self.key_points:
+                totals[ep["reason"]] += ep["seconds"]
+            lines += ["", "Main causes of distraction:"]
+            lines += [f"  {fmt(sec):>8}  {why}" for why, sec in totals.most_common(3)]
+            longest = sorted(self.key_points, key=lambda e: e["seconds"], reverse=True)
+            shown = sorted(longest[:KEY_POINTS_IN_SUMMARY], key=lambda e: e["at"])
+            lines += ["", "Key points:"] + [self.key_point_line(e) for e in shown]
+            if len(self.key_points) > len(shown):
+                lines.append(f"  (+{len(self.key_points) - len(shown)} shorter ones in notes.txt)")
+        lines += ["", f"Files: {self.dir}"]
+        return "\n".join(lines)
+
+    def finish(self):
+        self.end_episode(time.time())
+        self.log("SESSION_END", f"length={fmt(time.time() - self.start)}")
+        text = self.summary_text()
+        with open(os.path.join(self.dir, "summary.txt"), "w", encoding="utf-8") as f:
+            f.write(text)
+        new = not os.path.exists(MASTER_CSV)
+        with open(MASTER_CSV, "a", newline="", encoding="utf-8") as f:
+            w = csv.writer(f)
+            if new:
+                w.writerow(["session", "length_min", "tracked_min", "avg_focus", "min_focus",
+                            "distractions", "yawns", "drowsiness", "perclos_alerts",
+                            "no_face_events", "longest_focus_streak_min"])
+            c = self.counts
+            w.writerow([self.id, f"{(time.time() - self.start) / 60:.1f}", f"{self.tracked / 60:.1f}",
+                        f"{self.avg_focus():.0f}", f"{self.min_focus:.0f}", c.get("DISTRACTION", 0),
+                        c.get("YAWN", 0), c.get("DROWSINESS", 0), c.get("PERCLOS", 0),
+                        c.get("NO_FACE", 0), f"{self.longest_streak / 60:.1f}"])
+        self.events_f.close()
+        self.samples_f.close()
+        return text
+
+
+# --------------------------------------------------------------------------
+# Optional tray icon (needs: pip install pystray pillow)
+# --------------------------------------------------------------------------
+def start_tray(stop_evt, recal_evt, summary_cb):
+    try:
+        import pystray
+        from PIL import Image, ImageDraw
+    except ImportError:
+        return None
+    img = Image.new("RGB", (64, 64), (30, 30, 30))
+    ImageDraw.Draw(img).ellipse((12, 12, 52, 52), fill=(0, 200, 120))
+    menu = pystray.Menu(
+        pystray.MenuItem("Show summary so far",
+                         lambda *_: threading.Thread(target=summary_cb, daemon=True).start()),
+        pystray.MenuItem("Recalibrate", lambda *_: recal_evt.set()),
+        pystray.MenuItem("Stop and show summary", lambda *_: stop_evt.set()),
+    )
+    icon = pystray.Icon("focus_monitor", img, "Focus Monitor", menu)
+    icon.run_detached()
+    return icon
+
+
+# --------------------------------------------------------------------------
+# Main
+# --------------------------------------------------------------------------
+def main():
+    global SOUND_ENABLED
+    ap = argparse.ArgumentParser(description="Background focus / drowsiness monitor")
+    ap.add_argument("--show", action="store_true", help="show a live preview window")
+    ap.add_argument("--camera", type=int, default=0, help="webcam index (default 0)")
+    ap.add_argument("--delay", type=float, default=5.0,
+                    help="seconds to wait after launch before calibrating (default 5)")
+    ap.add_argument("--no-sound", action="store_true")
+    ap.add_argument("--no-popup", action="store_true", help="don't show the summary pop-up at the end")
+    ap.add_argument("--stop", action="store_true", help="ask a running instance to stop, then exit")
+    ap.add_argument("--no-notes-calibration", action="store_true",
+                    help="skip the notebook step and use default writing posture")
+    ap.add_argument("--no-phone", action="store_true", help="disable phone detection")
+    args = ap.parse_args()
+
+    if args.stop:
+        open(STOP_FLAG, "w").close()
+        print("Stop requested. The running monitor will save its summary and exit within a few seconds.")
+        return
+    if os.path.exists(STOP_FLAG):
+        os.remove(STOP_FLAG)
+    if args.no_sound:
+        SOUND_ENABLED = False
+
+    stop_evt, recal_evt = threading.Event(), threading.Event()
+
+    def _sig(*_):
+        stop_evt.set()
+
+    for name in ("SIGINT", "SIGTERM", "SIGBREAK"):
+        if hasattr(signal, name):
+            signal.signal(getattr(signal, name), _sig)
+
+    landmarker = build_landmarker()
+    cap = (cv2.VideoCapture(args.camera, cv2.CAP_DSHOW) if os.name == "nt"
+           else cv2.VideoCapture(args.camera))
+    cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+    if not cap.isOpened():
+        landmarker.close()
+        raise RuntimeError("Could not open the webcam. Is another app (Zoom, Teams...) using it?")
+
+    phone_detector = None if args.no_phone else build_phone_detector()
+    session = Session()
+    tray = start_tray(stop_evt, recal_evt,
+                      lambda: popup("Focus Monitor - session so far", session.summary_text()))
+    session.log("SESSION_START", f"camera={args.camera} tray={'yes' if tray else 'no'}")
+    beep("start")
+
+    t0 = time.time()
+    begin_at = t0 + args.delay
+    last_ts, last_time, last_flag_check, last_sample = -1, t0, t0, t0
+    read_failures = 0
+
+    yawn_t = HoldTimer(YAWN_DURATION)
+    eye_t = HoldTimer(DROWSINESS_DURATION)
+    distraction_score, distracted, perclos_alerted = 0.0, False, False
+    baseline, calib_samples, calib_start = None, [], None
+    ear_thr, mar_thr, smooth = EAR_THRESHOLD, MAR_THRESHOLD, None
+    eye_closed_since = None
+    blink_times, perclos_win, yawn_times = deque(), deque(), deque()
+    distraction_times = deque()
+    last_break_reminder = 0.0
+    break_reason = None
+    no_face_since, no_face_active = None, False
+    notes, note_samples, note_start = None, [], None
+    state, looking_down = "screen", False
+    off_since, reasons = None, Counter()
+    motion = deque()
+    idle_t = HoldTimer(IDLE_SECONDS)
+    phone_seen, last_phone_check = 0.0, 0.0
+    focus = 100.0
+    ear = mar = perclos = 0.0
+
+    try:
+        while not stop_evt.is_set():
+            now = time.time()
+
+            if now - last_flag_check >= 1.0:           # `--stop` from another terminal
+                last_flag_check = now
+                if os.path.exists(STOP_FLAG):
+                    break
+
+            if recal_evt.is_set():
+                recal_evt.clear()
+                baseline, calib_samples, calib_start, smooth = None, [], None, None
+                notes, note_samples, note_start, state = None, [], None, "screen"
+                session.end_episode(now)
+                distraction_score, distracted, off_since = 0.0, False, None
+                reasons.clear()
+                motion.clear()
+                idle_t.reset()
+                ear_thr, mar_thr = EAR_THRESHOLD, MAR_THRESHOLD
+                begin_at = now + args.delay
+                beep("start")
+
+            ok, frame = cap.read()
+            if not ok:
+                read_failures += 1
+                if read_failures > 100:
+                    session.log("ERROR", "camera stopped delivering frames")
+                    break
+                time.sleep(0.05)
+                continue
+            read_failures = 0
+
+            if now < begin_at:                         # time to get in position
+                time.sleep(0.05)
+                last_time = now
+                continue
+
+            dt = min(now - last_time, 0.2)
+            last_time = now
+            frame = cv2.flip(frame, 1)
+            h, w, _ = frame.shape
+            overlay = []
+
+            ts = int((now - t0) * 1000)
+            if ts <= last_ts:                          # timestamps must strictly increase
+                ts = last_ts + 1
+            last_ts = ts
+            results = landmarker.detect_for_video(
+                mp.Image(image_format=mp.ImageFormat.SRGB, data=cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)), ts)
+
+            if results.face_landmarks:
+                if no_face_active:
+                    session.end_episode(now)
+                no_face_since, no_face_active = None, False
+                lm = results.face_landmarks[0]
+                mar = ratio(lm, UPPER_LIP, LOWER_LIP, LEFT_CORNER, RIGHT_CORNER, w, h)
+                ear = (eye_ratio(lm, LEFT_EYE, w, h) + eye_ratio(lm, RIGHT_EYE, w, h)) / 2
+                yaw, pitch = head_pose_deg(results.facial_transformation_matrixes[0])
+                gh, gv = gaze_offset(results.face_blendshapes[0])
+
+                # ---------------- Calibration ----------------
+                if baseline is None:
+                    if calib_start is None:
+                        calib_start = now
+                    calib_samples.append([ear, mar, yaw, pitch, gh, gv])
+                    left = max(0.0, CALIBRATION_SECONDS - (now - calib_start))
+                    overlay.append((f"Calibrating ({left:.1f}s): look at the screen, mouth closed",
+                                    CYAN, 0.7, 2))
+                    if left <= 0 and len(calib_samples) >= 10:
+                        med = np.median(calib_samples, axis=0)
+                        ear_thr = float(np.clip(med[0] * EAR_RATIO, *EAR_CLIP))
+                        mar_thr = float(np.clip(med[1] + MAR_MARGIN, *MAR_CLIP))
+                        baseline = med[2:]
+                        calib_samples, smooth = [], None
+                        yawn_t.reset()
+                        eye_t.reset()
+                        distraction_score, distracted = 0.0, False
+                        session.log("CALIBRATED", f"ear_thr={ear_thr:.2f} mar_thr={mar_thr:.2f} "
+                                                  f"yaw={baseline[0]:.0f} pitch={baseline[1]:.0f}")
+                        beep("ready")
+
+                # ------------- Notebook calibration -------------
+                elif notes is None:
+                    if args.no_notes_calibration:
+                        notes = default_note_profile()
+                    elif note_start is None:
+                        popup("Focus Monitor - step 2 of 2",
+                              "Press OK, then look at your notebook and write normally "
+                              "until you hear two beeps (about 10 seconds).")
+                        note_start = time.time() + NOTE_DELAY_SECONDS
+                        last_time = time.time()
+                    elif now < note_start:
+                        overlay.append(("Get ready to write in your notebook", CYAN, 0.7, 2))
+                    else:
+                        note_samples.append([ear, yaw, pitch, gh, gv])
+                        overlay.append(("Calibrating notes: keep writing", CYAN, 0.7, 2))
+                        if now - note_start >= NOTE_CALIBRATION_SECONDS and len(note_samples) >= 10:
+                            notes = make_note_profile(note_samples, baseline)
+                            if notes is None:
+                                notes = default_note_profile()
+                                session.log("NOTES_DEFAULT", "no downward look seen; press c to retry")
+                            else:
+                                session.log("NOTES_CALIBRATED",
+                                            f"down={notes['down']:.0f} yaw={notes['yaw']:+.0f} "
+                                            f"sign={notes['sign']:+.0f} ear={notes['ear']:.2f}")
+                            # always audible: you are not looking at the screen right now
+                            try:
+                                import winsound
+                                winsound.Beep(900, 150)
+                                winsound.Beep(1300, 150)
+                            except ImportError:
+                                print("\a", end="", flush=True)
+
+                # ---------------- Detection ----------------
+                else:
+                    # Yawn
+                    yawn_active, fired = yawn_t.update(mar > mar_thr, now)
+                    if fired:
+                        yawn_times.append(now)
+                        session.log("YAWN", f"mar={mar:.2f}")
+                        beep()
+                    while yawn_times and now - yawn_times[0] > 300:
+                        yawn_times.popleft()
+
+                    # Eyes: long closure, blinks, PERCLOS
+                    raw_down = wrap(pitch - baseline[1]) * notes["sign"]
+                    looking_down = (raw_down >= min(NOTE_ENTER_DEG, max(notes["down"] * 0.5, 4.0))
+                                    or baseline[3] - gv >= NOTE_ENTER_GAZE)
+                    eye_thr = eye_threshold(ear_thr, looking_down, notes)
+                    closed = ear < eye_thr
+                    eye_active, fired = eye_t.update(closed, now)
+                    if fired:
+                        session.log("DROWSINESS", f"eyes closed >{DROWSINESS_DURATION:.0f}s ear={ear:.2f}")
+                        beep()
+                    if closed and eye_closed_since is None:
+                        eye_closed_since = now
+                    elif not closed and eye_closed_since is not None:
+                        if now - eye_closed_since < BLINK_MAX_SECONDS:
+                            blink_times.append(now)
+                            session.blinks += 1
+                        eye_closed_since = None
+                    while blink_times and now - blink_times[0] > 60:
+                        blink_times.popleft()
+
+                    perclos_win.append((now, dt, closed))
+                    while perclos_win and now - perclos_win[0][0] > PERCLOS_WINDOW:
+                        perclos_win.popleft()
+                    span = sum(d for _, d, _ in perclos_win)
+                    perclos = (sum(d for _, d, c in perclos_win if c) / span
+                               if span >= PERCLOS_MIN_SPAN else 0.0)
+                    if perclos > PERCLOS_ALERT and not perclos_alerted:
+                        perclos_alerted = True
+                        session.log("PERCLOS", f"{perclos:.0%} of last {PERCLOS_WINDOW:.0f}s eyes closed")
+                        beep()
+                    elif perclos < PERCLOS_ALERT * 0.6:
+                        perclos_alerted = False
+
+                    # Distraction: pose + gaze vs baseline, smoothed, leaky bucket
+                    delta = np.array([yaw, pitch, gh, gv]) - baseline
+                    delta[0], delta[1] = wrap(delta[0]), wrap(delta[1])
+                    smooth = delta if smooth is None else SMOOTHING * delta + (1 - SMOOTHING) * smooth
+                    d_yaw, d_pitch, d_gh, d_gv = smooth
+                    state, reason = classify(d_yaw, d_pitch * notes["sign"], d_gh, d_gv, notes)
+
+                    # Head down but frozen for a long time is not note-taking.
+                    motion.append((now, yaw, pitch, gh, gv))
+                    while motion and now - motion[0][0] > IDLE_WINDOW:
+                        motion.popleft()
+                    still = (state == "notes" and now - motion[0][0] >= IDLE_WINDOW * 0.8
+                             and bool(np.all(np.std([m[1:] for m in motion], axis=0) < IDLE_STD)))
+                    idle, _ = idle_t.update(still, now)
+                    if idle:
+                        state, reason = "away", "looking down without moving (not writing)"
+
+                    if phone_detector and now - last_phone_check >= PHONE_CHECK_INTERVAL:
+                        last_phone_check = now
+                        image = mp.Image(image_format=mp.ImageFormat.SRGB,
+                                         data=cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+                        if phone_detector.detect(image).detections:
+                            phone_seen = now
+                    if phone_seen and now - phone_seen < 1.5 * PHONE_CHECK_INTERVAL:
+                        state, reason = "away", "phone in view"
+
+                    if state == "away":
+                        if off_since is None:
+                            off_since = now
+                        reasons[reason] += dt
+                        distraction_score = min(distraction_score + dt, DISTRACTION_SECONDS * 1.5)
+                    else:
+                        # writing clears a build-up faster than it built
+                        distraction_score = max(distraction_score - 2 * dt, 0.0)
+                    if state == "notes":
+                        session.note_time += dt
+                    if distraction_score >= DISTRACTION_SECONDS:
+                        if not distracted:
+                            distracted = True
+                            why = reasons.most_common(1)[0][0]
+                            session.log("DISTRACTION", f"{why} | dYaw={d_yaw:+.0f} dPitch={d_pitch:+.0f} "
+                                                       f"gazeH={d_gh:+.2f} gazeV={d_gv:+.2f}")
+                            session.begin_episode(why, off_since)
+                            distraction_times.append(now)
+                            beep()
+                        session.episode["reason"] = reasons.most_common(1)[0][0]
+                    elif distraction_score < 0.3:      # hysteresis
+                        distracted = False
+                        # ended when you came back, not when the score finished draining
+                        session.end_episode(now - DISTRACTION_SECONDS * 0.75)
+                        if state != "away":
+                            off_since = None
+                            reasons.clear()
+
+                    # Keep only recent events for the break-reminder windows.
+                    while distraction_times and now - distraction_times[0] > DISTRACTION_BREAK_WINDOW:
+                        distraction_times.popleft()
+                    while yawn_times and now - yawn_times[0] > YAWN_BREAK_WINDOW:
+                        yawn_times.popleft()
+
+                    # Suggest a short break after repeated distraction or 5 yawns.
+                    if len(yawn_times) >= YAWN_BREAK_COUNT:
+                        break_reason = f"You have yawned {len(yawn_times)} times in {int(YAWN_BREAK_WINDOW / 60)} minutes."
+                    elif len(distraction_times) >= DISTRACTION_BREAK_COUNT:
+                        break_reason = f"You have had {len(distraction_times)} distraction events in {int(DISTRACTION_BREAK_WINDOW / 60)} minutes."
+                    else:
+                        break_reason = None
+
+                    if break_reason and now - last_break_reminder >= BREAK_REMINDER_COOLDOWN:
+                        last_break_reminder = now
+                        session.log("BREAK_REMINDER", break_reason)
+                        reminder_text = break_reason + "\n\nConsider taking a 5-minute break, resting your eyes, and stretching. Resume when you feel ready."
+                        threading.Thread(target=popup, args=("Focus Monitor - Break reminder", reminder_text), daemon=True).start()
+                        beep()
+
+                    # Focus score 0-100 (smoothed over ~2s)
+                    penalty = (0.5 * min(distraction_score / DISTRACTION_SECONDS, 1.0)
+                               + 0.3 * min(perclos / PERCLOS_ALERT, 1.0)
+                               + 0.2 * min(len(yawn_times) / 3, 1.0))
+                    focus += (100 * (1 - penalty) - focus) * min(1.0, dt / 2.0)
+                    session.tick(dt, focus, distracted, perclos)
+
+                    if now - last_sample >= SAMPLE_INTERVAL:
+                        last_sample = now
+                        session.sample(focus, perclos, ear, mar, distraction_score, len(blink_times), state)
+                        if tray:
+                            tray.title = f"Focus Monitor - focus {focus:.0f}/100"
+
+                    fc = GREEN if focus >= FOCUS_GOOD else ORANGE if focus >= FOCUS_LOW else RED
+                    overlay += [
+                        (f"Focus: {focus:3.0f}/100  [{state.upper()}]", fc, 0.9, 2),
+                        (f"MAR {mar:.2f}/{mar_thr:.2f} | Yawns: {session.counts.get('YAWN', 0)}", GREEN, 0.7, 2),
+                        (f"EAR {ear:.2f}/{eye_thr:.2f} | PERCLOS {perclos:.0%} | Blinks/min {len(blink_times)}",
+                         RED if (eye_active or perclos_alerted) else GREEN, 0.6, 2),
+                        (f"dYaw {d_yaw:+.0f} dPitch {d_pitch:+.0f} gazeH {d_gh:+.2f} gazeV {d_gv:+.2f} | "
+                         f"Distractions: {session.counts.get('DISTRACTION', 0)}",
+                         ORANGE if distracted else GREEN, 0.55, 2),
+                    ]
+                    if yawn_active:
+                        overlay.append(("YAWN DETECTED!", RED, 1.0, 3))
+                    if eye_active:
+                        overlay.append(("DROWSINESS ALERT!", RED, 1.0, 3))
+                    if perclos_alerted:
+                        overlay.append(("FATIGUE (PERCLOS) ALERT!", RED, 1.0, 3))
+                    if distracted:
+                        overlay.append(("DISTRACTION ALERT!", ORANGE, 1.0, 3))
+                    if break_reason:
+                        overlay.append(("BREAK SUGGESTED - take 5 minutes", CYAN, 0.8, 3))
+
+            # ---------------- No face ----------------
+            else:
+                yawn_t.reset()
+                eye_t.reset()
+                idle_t.reset()
+                motion.clear()
+                eye_closed_since, smooth = None, None
+                if no_face_since is None:
+                    no_face_since = now
+                gone = now - no_face_since
+                if state == "notes" and gone < NOTE_FACE_LOST_GRACE:
+                    session.note_time += dt        # bent over the page: not an error
+                    overlay.append(("Writing (face out of view)", CYAN, 0.7, 2))
+                elif gone >= NO_FACE_SECONDS:
+                    if baseline is not None and notes is not None:
+                        session.away(dt)
+                    if not no_face_active:
+                        no_face_active = True
+                        state = "away"
+                        session.end_episode(no_face_since)
+                        distraction_score, distracted, off_since = 0.0, False, None
+                        reasons.clear()
+                        if notes is not None:
+                            session.begin_episode("left the camera view", no_face_since)
+                        session.log("NO_FACE", f">{NO_FACE_SECONDS:.0f}s without a face")
+                        beep()
+                    overlay.append(("NO FACE DETECTED", RED, 1.2, 3))
+
+            # ---------------- Output ----------------
+            if args.show:
+                y = 40
+                for text, color, scale, thick in overlay:
+                    cv2.putText(frame, text, (30, y), cv2.FONT_HERSHEY_SIMPLEX, scale, color, thick)
+                    y += int(40 * scale)
+                cv2.imshow("Focus Monitor  (q = quit, c = recalibrate)", frame)
+                key = cv2.waitKey(1) & 0xFF
+                if key == ord("q"):
+                    break
+                if key == ord("c"):
+                    recal_evt.set()
+            else:
+                time.sleep(max(0.0, 1.0 / TARGET_FPS - (time.time() - now)))
+    finally:
+        text = None
+        try:
+            text = session.finish()
+        except Exception:
+            with open(ERROR_LOG, "a", encoding="utf-8") as f:
+                f.write(f"{datetime.now()}\n{traceback.format_exc()}\n")
+        if tray:
+            try:
+                tray.stop()
+            except Exception:
+                pass
+        landmarker.close()
+        if phone_detector:
+            phone_detector.close()
+        cap.release()
+        if args.show:
+            cv2.destroyAllWindows()
+        if text:
+            print("\n" + text)
+            if not args.no_popup:
+                popup("Focus Monitor - session summary", text)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception:
+        err = traceback.format_exc()
+        try:
+            with open(ERROR_LOG, "a", encoding="utf-8") as f:
+                f.write(f"{datetime.now()}\n{err}\n")
+        except Exception:
+            pass
+        popup("Focus Monitor error", f"{err.strip().splitlines()[-1]}\n\nDetails: {ERROR_LOG}")
+        sys.exit(1)
